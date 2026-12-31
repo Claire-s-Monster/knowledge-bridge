@@ -55,7 +55,7 @@ class PromotionResult(BaseModel):
 
     success: bool
     entry_id: str  # staging_queue ID or UCKN entry ID
-    status: Literal["promoted", "staged", "rejected"]
+    status: Literal["promoted", "staged", "rejected", "already_processed"]
     reason: str | None = None
 
 

@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from knowledge_bridge.clients.session_intel import _as_learning
 from knowledge_bridge.core.service import KnowledgeBridgeService
 from knowledge_bridge.lean.interface import LeanMCPInterface
+from knowledge_bridge.persistence.sqlite import SQLiteBackend
 from knowledge_bridge.webhooks.events import EventType
 
 
@@ -156,29 +158,31 @@ class TestBatchPromote:
         service: KnowledgeBridgeService,
         mock_session_client,
     ) -> None:
-        """Test batch promote accepts a learning shaped like the client returns."""
+        """Real-shape records (no confidence, s=1, f=0) go through _as_learning and stage."""
         mock_session_client.get_session_learnings.return_value = [
-            {
-                "problem": "Formatting or lint checks in knowledge-bridge",
-                "solution": "knowledge-bridge: ruff handles both linting and formatting.",
-                "id": "learn_88866055f6d6",
-                "category": "pattern",
-                "trigger_context": "Formatting or lint checks in knowledge-bridge",
-                "learning_content": "knowledge-bridge: ruff handles both linting and formatting.",
-                "project_name": "knowledge-bridge",
-                "source_session_id": "949b45a9-9b8a-44ee-b7bb-d203d5533da9",
-                "success_count": 1,
-                "failure_count": 0,
-                "created_at": "2026-10-08T16:01:45.261204+00:00",
-                "last_used": "2026-10-08T16:01:45.261204+00:00",
-            }
+            _as_learning(
+                {
+                    "id": "learn_88866055f6d6",
+                    "category": "pattern",
+                    "trigger_context": "Formatting or lint checks in knowledge-bridge",
+                    "learning_content": "knowledge-bridge: ruff handles linting and formatting.",
+                    "project_name": "knowledge-bridge",
+                    "source_session_id": "949b45a9-9b8a-44ee-b7bb-d203d5533da9",
+                    "success_count": 1,
+                    "failure_count": 0,
+                    "created_at": "2026-10-08T16:01:45.261204+00:00",
+                    "last_used": "2026-10-08T16:01:45.261204+00:00",
+                }
+            )
         ]
 
         result = await service.batch_promote("test-session")
 
         assert result.total_learnings == 1
         assert result.rejected == 0
-        assert result.promoted_immediately + result.staged_for_review == 1
+        assert result.promoted_immediately == 0
+        assert result.staged_for_review == 1
+        assert result.details[0].status == "staged"
 
     @pytest.mark.asyncio
     async def test_batch_promote_stop_hook_filter_stages_and_rejects(
@@ -232,22 +236,23 @@ class TestBatchPromote:
         self,
         service: KnowledgeBridgeService,
     ) -> None:
-        """Overlapping calls must not both pass the dedupe check."""
+        """The atomic insert dedupes even when the existence check says no twice."""
         service.webhook_emitter.emit = AsyncMock()
-        original_exists = service.database.staged_source_exists
 
-        async def slow_exists(source: str, source_id: str) -> bool:
-            await asyncio.sleep(0.01)  # widen the check-then-write race window
-            return await original_exists(source, source_id)
+        async def never_exists(source: str, source_id: str) -> bool:
+            await asyncio.sleep(0.01)  # yield between check and insert
+            return False
 
-        service.database.staged_source_exists = slow_exists  # type: ignore[method-assign]
+        service.database.staged_source_exists = never_exists  # type: ignore[method-assign]
         config = {"min_confidence": 0.7}
 
-        await asyncio.gather(
+        first, second = await asyncio.gather(
             service.batch_promote("test-session", filter_config=config),
             service.batch_promote("test-session", filter_config=config),
         )
 
+        assert first.staged_for_review + second.staged_for_review == 1
+        assert first.already_processed + second.already_processed == 1
         queue = await service.database.query_staging_queue(status=None)
         assert len([e for e in queue if e["source_id"] == "learn-1"]) == 1
         staged_calls = [
@@ -256,6 +261,81 @@ class TestBatchPromote:
             if c.args[0] == EventType.LEARNING_STAGED
         ]
         assert len(staged_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_batch_promote_string_confidence_is_normalized(
+        self,
+        service: KnowledgeBridgeService,
+        mock_session_client,
+    ) -> None:
+        """A numeric-string confidence is compared as a float; junk is rejected."""
+        base = {"problem": "p", "solution": "s"}
+        mock_session_client.get_session_learnings.return_value = [
+            {**base, "id": "a", "confidence": "0.75"},
+            {**base, "id": "b", "confidence": "abc"},
+            {**base, "id": "c", "confidence": 7},
+            {**base, "id": "d", "confidence": float("nan")},
+        ]
+
+        result = await service.batch_promote("s", filter_config={"min_confidence": 0.7})
+
+        assert result.staged_for_review == 1
+        assert result.rejected == 3
+
+    @pytest.mark.asyncio
+    async def test_immediate_promotion_duplicate_emits_nothing(
+        self,
+        service: KnowledgeBridgeService,
+    ) -> None:
+        """An immediate promotion that loses the atomic insert reports already_processed."""
+        service.webhook_emitter.emit = AsyncMock()
+        content = {"problem": "p", "solution": "s"}
+        await service.database.save_staged_entry(
+            {"id": "kb-old", "source": "session-intelligence", "source_id": "x", "content": {}}
+        )
+
+        async def never_exists(source: str, source_id: str) -> bool:
+            return False
+
+        service.database.staged_source_exists = never_exists  # type: ignore[method-assign]
+        result = await service.promote_learning(
+            "session-intelligence", "x", content, promotion_type="immediate"
+        )
+
+        assert result.status == "already_processed"
+        service.webhook_emitter.emit.assert_not_called()
+
+
+class TestSQLiteStagedDedupe:
+    """The partial unique index makes the session-intelligence insert atomic."""
+
+    @pytest.mark.asyncio
+    async def test_second_insert_for_same_source_id_is_ignored(self, tmp_path) -> None:
+        db = SQLiteBackend(tmp_path / "kb.db")
+        await db.initialize()
+        try:
+            first = {"id": "kb-1", "source": "session-intelligence", "source_id": "L1"}
+            second = {"id": "kb-2", "source": "session-intelligence", "source_id": "L1"}
+            assert await db.save_staged_entry({**first, "content": {"v": 1}}) is True
+            assert await db.save_staged_entry({**second, "content": {"v": 2}}) is False
+
+            rows = await db.query_staging_queue(status=None)
+            assert [r["id"] for r in rows] == ["kb-1"]
+            assert await db.get_staged_entry("kb-2") is None
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_other_sources_are_not_deduped(self, tmp_path) -> None:
+        db = SQLiteBackend(tmp_path / "kb.db")
+        await db.initialize()
+        try:
+            for i in (1, 2):
+                entry = {"id": f"kb-{i}", "source": "direct", "source_id": "L1", "content": {}}
+                assert await db.save_staged_entry(entry) is True
+            assert len(await db.query_staging_queue(status=None)) == 2
+        finally:
+            await db.close()
 
     @pytest.mark.asyncio
     async def test_batch_promote_skips_previously_rejected_entry(

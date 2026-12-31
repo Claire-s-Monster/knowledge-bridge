@@ -42,8 +42,18 @@ class MockDatabaseBackend(BaseDatabaseBackend):
         self._is_connected = False
 
     # Staging Queue
-    async def save_staged_entry(self, entry_data: dict[str, Any]) -> None:
+    async def save_staged_entry(self, entry_data: dict[str, Any]) -> bool:
+        # Same uniqueness as the SQLite partial unique index; no await between
+        # check and write, so it is atomic like the database insert.
+        if entry_data["source"] == "session-intelligence" and entry_data.get("source_id"):
+            if any(
+                e.get("source") == "session-intelligence"
+                and e.get("source_id") == entry_data["source_id"]
+                for e in self._staging_queue.values()
+            ):
+                return False
         self._staging_queue[entry_data["id"]] = entry_data
+        return True
 
     async def get_staged_entry(self, entry_id: str) -> dict[str, Any] | None:
         return self._staging_queue.get(entry_id)

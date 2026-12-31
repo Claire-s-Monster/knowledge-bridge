@@ -53,7 +53,11 @@ class SQLiteBackend(BaseDatabaseBackend):
     CREATE INDEX IF NOT EXISTS idx_staging_status ON staging_queue(status);
     CREATE INDEX IF NOT EXISTS idx_staging_created ON staging_queue(created_at);
     CREATE INDEX IF NOT EXISTS idx_staging_source ON staging_queue(source);
-    CREATE INDEX IF NOT EXISTS idx_staging_source_id ON staging_queue(source, source_id);
+    -- Atomic dedupe of session-intelligence learnings (also serves source/source_id
+    -- lookups). The live DB has no session-intelligence rows, so creating this
+    -- unique index on an existing database is safe.
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_staging_si_source_id ON staging_queue(source, source_id)
+        WHERE source = 'session-intelligence' AND source_id IS NOT NULL;
 
     -- Webhook subscriptions
     CREATE TABLE IF NOT EXISTS webhooks (
@@ -192,8 +196,13 @@ class SQLiteBackend(BaseDatabaseBackend):
 
     # ===== Staging Queue Operations =====
 
-    async def save_staged_entry(self, entry_data: dict[str, Any]) -> None:
-        """Save or update a staged entry."""
+    async def save_staged_entry(self, entry_data: dict[str, Any]) -> bool:
+        """Save a staged entry; return True if a row was written.
+
+        session-intelligence entries with a source_id use INSERT ... ON CONFLICT
+        DO NOTHING against the partial unique index, so a duplicate is ignored
+        atomically (False) and never replaces the existing row.
+        """
         self._ensure_connected()
         assert self._conn is not None
 
@@ -201,12 +210,17 @@ class SQLiteBackend(BaseDatabaseBackend):
         if isinstance(created_at, datetime):
             created_at = self._timestamp_to_str(created_at)
 
-        await self._conn.execute(
-            """
-            INSERT OR REPLACE INTO staging_queue
+        dedupe = entry_data["source"] == "session-intelligence" and bool(
+            entry_data.get("source_id")
+        )
+        verb = "INSERT" if dedupe else "INSERT OR REPLACE"
+        suffix = " ON CONFLICT DO NOTHING" if dedupe else ""
+        cursor = await self._conn.execute(
+            f"""
+            {verb} INTO staging_queue
             (id, source, source_id, content, created_at, status, curator_notes, promoted_to)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?){suffix}
+            """,  # noqa: S608 - fragments are constants, values are bound
             (
                 entry_data["id"],
                 entry_data["source"],
@@ -218,7 +232,10 @@ class SQLiteBackend(BaseDatabaseBackend):
                 entry_data.get("promoted_to"),
             ),
         )
+        written = cursor.rowcount > 0
+        await cursor.close()
         await self._conn.commit()
+        return written
 
     async def get_staged_entry(self, entry_id: str) -> dict[str, Any] | None:
         """Get a staged entry by ID."""

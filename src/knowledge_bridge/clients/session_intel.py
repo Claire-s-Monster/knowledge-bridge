@@ -76,6 +76,9 @@ def _safe_count(value: Any) -> int:
                 number = int(value)
             except ValueError:
                 number = float(value)
+                if number == math.inf and "inf" not in value.lower():
+                    # Oversized numeric string ("9" * 5000), not the literal "inf".
+                    return MAX_COUNT
         elif isinstance(value, float):
             number = value
         else:

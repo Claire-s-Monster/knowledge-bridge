@@ -5,8 +5,8 @@ Orchestrates promotion, retrieval, feedback, and webhook operations.
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import math
 from datetime import datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -56,9 +56,28 @@ class KnowledgeBridgeService:
         self.session_client = session_client
         self.knowledge_store_client = knowledge_store_client
         self.webhook_emitter = webhook_emitter
-        # Serializes batch_promote so the dedupe check and the staging write
-        # are atomic within this (single) server process.
-        self._batch_promote_lock = asyncio.Lock()
+
+    @staticmethod
+    def _already_processed(learning_id: str | None) -> PromotionResult:
+        """Result for a session-intelligence learning that is already staged."""
+        return PromotionResult(
+            success=True,
+            entry_id="",
+            status="already_processed",
+            reason=f"Learning {learning_id} was already processed",
+        )
+
+    @staticmethod
+    def _normalize_confidence(value: Any) -> float:
+        """Coerce an explicit confidence to a float in 0..1, else 0.0."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = math.nan
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+            logger.debug("batch_promote invalid confidence %r treated as 0.0", value)
+            return 0.0
+        return number
 
     def _validate_staging_entry(self, content: dict[str, Any]) -> tuple[bool, str]:
         """Validate that entry has required fields for promotion.
@@ -161,12 +180,21 @@ class KnowledgeBridgeService:
 
         # Decide on immediate vs staged
         if promotion_type == "immediate":
+            # Cheap early skip so a known duplicate is not sent to UCKN; the
+            # atomic insert below is what guarantees correctness.
+            if (
+                source == "session-intelligence"
+                and learning_id
+                and await self.database.staged_source_exists(source, learning_id)
+            ):
+                return self._already_processed(learning_id)
+
             # Promote directly to UCKN
             result = await self.knowledge_store_client.promote(content)
             uckn_id = result.get("id", entry_id)
 
             # Save to staging as promoted
-            await self.database.save_staged_entry(
+            saved = await self.database.save_staged_entry(
                 {
                     "id": entry_id,
                     "source": source,
@@ -176,6 +204,8 @@ class KnowledgeBridgeService:
                     "promoted_to": uckn_id,
                 }
             )
+            if not saved:
+                return self._already_processed(learning_id)
 
             # Emit event
             await self.webhook_emitter.emit(
@@ -196,7 +226,7 @@ class KnowledgeBridgeService:
             )
         else:
             # Stage for review
-            await self.database.save_staged_entry(
+            saved = await self.database.save_staged_entry(
                 {
                     "id": entry_id,
                     "source": source,
@@ -205,6 +235,8 @@ class KnowledgeBridgeService:
                     "status": "pending",
                 }
             )
+            if not saved:
+                return self._already_processed(learning_id)
 
             # Emit event
             await self.webhook_emitter.emit(
@@ -237,15 +269,6 @@ class KnowledgeBridgeService:
         Returns:
             BatchPromotionResult with statistics.
         """
-        async with self._batch_promote_lock:
-            return await self._batch_promote_locked(session_id, filter_config)
-
-    async def _batch_promote_locked(
-        self,
-        session_id: str,
-        filter_config: dict[str, Any] | None,
-    ) -> BatchPromotionResult:
-        """Run batch_promote; the caller must hold ``_batch_promote_lock``."""
         filter_config = filter_config or {}
         min_confidence = filter_config.get("min_confidence", 0.5)
         categories = filter_config.get("categories", [])
@@ -274,7 +297,7 @@ class KnowledgeBridgeService:
 
         for learning in learnings:
             # Apply filters
-            confidence = learning.get("confidence", 0.5)
+            confidence = self._normalize_confidence(learning.get("confidence", 0.5))
             category = learning.get("category", "")
 
             if confidence < min_confidence:
@@ -329,6 +352,9 @@ class KnowledgeBridgeService:
                 content=learning,
                 promotion_type=promotion_type,
             )
+            if result.status == "already_processed":
+                already_processed += 1
+                continue
             results.append(result)
 
             if result.status == "promoted":

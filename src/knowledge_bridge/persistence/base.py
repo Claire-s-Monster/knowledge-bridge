@@ -55,8 +55,14 @@ class BaseDatabaseBackend(ABC):
     # ===== Staging Queue Operations =====
 
     @abstractmethod
-    async def save_staged_entry(self, entry_data: dict[str, Any]) -> None:
-        """Save or update a staged entry."""
+    async def save_staged_entry(self, entry_data: dict[str, Any]) -> bool:
+        """Save a staged entry; return True if a row was written.
+
+        A session-intelligence entry with a source_id is inserted atomically and
+        never replaces an existing row for the same (source, source_id); False
+        means it was already present and nothing was written. Other entries
+        are saved or replaced by id and always return True.
+        """
         pass
 
     @abstractmethod
