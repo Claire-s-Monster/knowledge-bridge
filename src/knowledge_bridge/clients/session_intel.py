@@ -57,6 +57,16 @@ def _as_learning(record: dict[str, Any]) -> dict[str, Any]:
     return learning
 
 
+def _safe_count(value: Any) -> int:
+    """Parse a success/failure count; malformed or negative values become 0."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(int(value or 0), 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def derive_confidence(record: dict[str, Any]) -> float:
     """Derive a confidence score from a learning's success/failure counts.
 
@@ -66,8 +76,8 @@ def derive_confidence(record: dict[str, Any]) -> float:
     to 3 places. It is capped at 0.75, below the immediate-promotion threshold,
     so derived scores always stage for curator review and never auto-promote.
     """
-    s = max(int(record.get("success_count") or 0), 0)
-    f = max(int(record.get("failure_count") or 0), 0)
+    s = _safe_count(record.get("success_count"))
+    f = _safe_count(record.get("failure_count"))
     return round(0.75 * (s + 1) / (s + f + 1), 3)
 
 

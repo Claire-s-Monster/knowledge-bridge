@@ -513,6 +513,10 @@ async def test_get_session_learnings_maps_fields_for_promotion() -> None:
         ({}, 0.75),
         ({"success_count": -3, "failure_count": -1}, 0.75),
         ({"success_count": 3, "failure_count": 1}, 0.6),
+        ({"success_count": "abc", "failure_count": 1}, 0.375),
+        ({"success_count": [1], "failure_count": {"a": 1}}, 0.75),
+        ({"success_count": "2", "failure_count": None}, 0.75),
+        ({"success_count": True, "failure_count": float("inf")}, 0.75),
     ],
 )
 def test_derive_confidence(record: dict[str, Any], expected: float) -> None:
