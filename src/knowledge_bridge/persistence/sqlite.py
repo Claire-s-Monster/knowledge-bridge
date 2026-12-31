@@ -53,6 +53,7 @@ class SQLiteBackend(BaseDatabaseBackend):
     CREATE INDEX IF NOT EXISTS idx_staging_status ON staging_queue(status);
     CREATE INDEX IF NOT EXISTS idx_staging_created ON staging_queue(created_at);
     CREATE INDEX IF NOT EXISTS idx_staging_source ON staging_queue(source);
+    CREATE INDEX IF NOT EXISTS idx_staging_source_id ON staging_queue(source, source_id);
 
     -- Webhook subscriptions
     CREATE TABLE IF NOT EXISTS webhooks (
@@ -234,6 +235,17 @@ class SQLiteBackend(BaseDatabaseBackend):
                     result["content"] = json.loads(result["content"])
                 return result
             return None
+
+    async def staged_source_exists(self, source: str, source_id: str) -> bool:
+        """Return True if a staging row exists for (source, source_id) in any status."""
+        self._ensure_connected()
+        assert self._conn is not None
+
+        async with self._conn.execute(
+            "SELECT 1 FROM staging_queue WHERE source = ? AND source_id = ? LIMIT 1",
+            (source, source_id),
+        ) as cursor:
+            return await cursor.fetchone() is not None
 
     async def query_staging_queue(
         self,

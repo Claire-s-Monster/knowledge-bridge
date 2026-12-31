@@ -256,6 +256,7 @@ class KnowledgeBridgeService:
         promoted = 0
         staged = 0
         rejected = 0
+        already_processed = 0
 
         for learning in learnings:
             # Apply filters
@@ -295,9 +296,17 @@ class KnowledgeBridgeService:
                 "immediate" if confidence >= self.IMMEDIATE_PROMOTION_THRESHOLD else "staged"
             )
 
+            learning_id = learning.get("id")
+            if learning_id and await self.database.staged_source_exists(
+                "session-intelligence", learning_id
+            ):
+                logger.debug(f"batch_promote skip already-processed learning {learning_id}")
+                already_processed += 1
+                continue
+
             result = await self.promote_learning(
                 source="session-intelligence",
-                learning_id=learning.get("id"),
+                learning_id=learning_id,
                 content=learning,
                 promotion_type=promotion_type,
             )
@@ -316,13 +325,15 @@ class KnowledgeBridgeService:
 
         logger.info(
             f"batch_promote session={session_id} total={len(learnings)} "
-            f"staged={staged} promoted={promoted} rejected={rejected}"
+            f"staged={staged} promoted={promoted} rejected={rejected} "
+            f"already_processed={already_processed}"
         )
         return BatchPromotionResult(
             total_learnings=len(learnings),
             promoted_immediately=promoted,
             staged_for_review=staged,
             rejected=rejected,
+            already_processed=already_processed,
             details=results,
         )
 

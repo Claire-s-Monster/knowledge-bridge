@@ -48,6 +48,12 @@ class MockDatabaseBackend(BaseDatabaseBackend):
     async def get_staged_entry(self, entry_id: str) -> dict[str, Any] | None:
         return self._staging_queue.get(entry_id)
 
+    async def staged_source_exists(self, source: str, source_id: str) -> bool:
+        return any(
+            e.get("source") == source and e.get("source_id") == source_id
+            for e in self._staging_queue.values()
+        )
+
     async def query_staging_queue(
         self,
         status: str | None = None,

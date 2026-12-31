@@ -66,6 +66,7 @@ class BatchPromotionResult(BaseModel):
     promoted_immediately: int
     staged_for_review: int
     rejected: int
+    already_processed: int = 0
     details: list[PromotionResult] = Field(default_factory=list)
 
 

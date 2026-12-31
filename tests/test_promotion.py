@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from knowledge_bridge.core.service import KnowledgeBridgeService
 from knowledge_bridge.lean.interface import LeanMCPInterface
+from knowledge_bridge.webhooks.events import EventType
 
 
 class TestPromoteLearning:
@@ -196,6 +199,55 @@ class TestBatchPromote:
         assert rejected.status == "rejected"
         assert "0.5" in rejected.reason
         assert "0.7" in rejected.reason
+
+    @pytest.mark.asyncio
+    async def test_batch_promote_twice_stages_each_learning_once(
+        self,
+        service: KnowledgeBridgeService,
+    ) -> None:
+        """Repeated Stop-hook calls must not re-stage or re-emit learnings."""
+        service.webhook_emitter.emit = AsyncMock()
+        config = {"min_confidence": 0.7}
+
+        first = await service.batch_promote("test-session", filter_config=config)
+        second = await service.batch_promote("test-session", filter_config=config)
+
+        assert first.staged_for_review == 1
+        assert first.already_processed == 0
+        assert second.staged_for_review == 0
+        assert second.already_processed == 1
+        assert second.rejected == 1
+        queue = await service.database.query_staging_queue(status=None)
+        assert len([e for e in queue if e["source_id"] == "learn-1"]) == 1
+        staged_calls = [
+            c
+            for c in service.webhook_emitter.emit.call_args_list
+            if c.args[0] == EventType.LEARNING_STAGED
+        ]
+        assert len(staged_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_batch_promote_skips_previously_rejected_entry(
+        self,
+        service: KnowledgeBridgeService,
+    ) -> None:
+        """A row in any status (e.g. rejected by curator) is not re-staged."""
+        await service.database.save_staged_entry(
+            {
+                "id": "kb-old",
+                "source": "session-intelligence",
+                "source_id": "learn-1",
+                "content": {},
+                "status": "rejected",
+            }
+        )
+        service.webhook_emitter.emit = AsyncMock()
+
+        result = await service.batch_promote("test-session", filter_config={"min_confidence": 0.7})
+
+        assert result.staged_for_review == 0
+        assert result.already_processed == 1
+        service.webhook_emitter.emit.assert_not_called()
 
 
 class TestGetStagingQueue:

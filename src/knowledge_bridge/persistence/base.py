@@ -65,6 +65,11 @@ class BaseDatabaseBackend(ABC):
         pass
 
     @abstractmethod
+    async def staged_source_exists(self, source: str, source_id: str) -> bool:
+        """Return True if a staging row exists for (source, source_id) in any status."""
+        pass
+
+    @abstractmethod
     async def query_staging_queue(
         self,
         status: str | None = None,
