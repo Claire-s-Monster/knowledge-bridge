@@ -5,6 +5,7 @@ Orchestrates promotion, retrieval, feedback, and webhook operations.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime
 from typing import Any, Literal
@@ -55,6 +56,9 @@ class KnowledgeBridgeService:
         self.session_client = session_client
         self.knowledge_store_client = knowledge_store_client
         self.webhook_emitter = webhook_emitter
+        # Serializes batch_promote so the dedupe check and the staging write
+        # are atomic within this (single) server process.
+        self._batch_promote_lock = asyncio.Lock()
 
     def _validate_staging_entry(self, content: dict[str, Any]) -> tuple[bool, str]:
         """Validate that entry has required fields for promotion.
@@ -233,6 +237,15 @@ class KnowledgeBridgeService:
         Returns:
             BatchPromotionResult with statistics.
         """
+        async with self._batch_promote_lock:
+            return await self._batch_promote_locked(session_id, filter_config)
+
+    async def _batch_promote_locked(
+        self,
+        session_id: str,
+        filter_config: dict[str, Any] | None,
+    ) -> BatchPromotionResult:
+        """Run batch_promote; the caller must hold ``_batch_promote_lock``."""
         filter_config = filter_config or {}
         min_confidence = filter_config.get("min_confidence", 0.5)
         categories = filter_config.get("categories", [])
@@ -242,7 +255,8 @@ class KnowledgeBridgeService:
 
         if not learnings:
             logger.info(
-                f"batch_promote session={session_id} total=0 staged=0 promoted=0 rejected=0"
+                "batch_promote session=%r total=0 staged=0 promoted=0 rejected=0",
+                session_id,
             )
             return BatchPromotionResult(
                 total_learnings=0,
@@ -265,7 +279,7 @@ class KnowledgeBridgeService:
 
             if confidence < min_confidence:
                 reason = f"Confidence {confidence} below threshold {min_confidence}"
-                logger.info(f"batch_promote rejected learning {learning.get('id')}: {reason}")
+                logger.debug("batch_promote rejected learning %r: %r", learning.get("id"), reason)
                 results.append(
                     PromotionResult(
                         success=False,
@@ -279,7 +293,12 @@ class KnowledgeBridgeService:
 
             if categories and category not in categories:
                 reason = f"Category {category} not in filter {categories}"
-                logger.info(f"batch_promote rejected learning {learning.get('id')}: {reason}")
+                logger.debug(
+                    "batch_promote rejected learning %r (category %r): %r",
+                    learning.get("id"),
+                    category,
+                    reason,
+                )
                 results.append(
                     PromotionResult(
                         success=False,
@@ -300,7 +319,7 @@ class KnowledgeBridgeService:
             if learning_id and await self.database.staged_source_exists(
                 "session-intelligence", learning_id
             ):
-                logger.debug(f"batch_promote skip already-processed learning {learning_id}")
+                logger.debug("batch_promote skip already-processed learning %r", learning_id)
                 already_processed += 1
                 continue
 
@@ -318,15 +337,22 @@ class KnowledgeBridgeService:
                 staged += 1
             else:
                 rejected += 1
-                logger.info(
-                    f"batch_promote rejected learning {learning.get('id')}: "
-                    f"{result.status} ({result.reason})"
+                logger.debug(
+                    "batch_promote rejected learning %r: %r (%r)",
+                    learning.get("id"),
+                    result.status,
+                    result.reason,
                 )
 
         logger.info(
-            f"batch_promote session={session_id} total={len(learnings)} "
-            f"staged={staged} promoted={promoted} rejected={rejected} "
-            f"already_processed={already_processed}"
+            "batch_promote session=%r total=%d staged=%d promoted=%d rejected=%d "
+            "already_processed=%d",
+            session_id,
+            len(learnings),
+            staged,
+            promoted,
+            rejected,
+            already_processed,
         )
         return BatchPromotionResult(
             total_learnings=len(learnings),

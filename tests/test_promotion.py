@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -217,6 +218,36 @@ class TestBatchPromote:
         assert second.staged_for_review == 0
         assert second.already_processed == 1
         assert second.rejected == 1
+        queue = await service.database.query_staging_queue(status=None)
+        assert len([e for e in queue if e["source_id"] == "learn-1"]) == 1
+        staged_calls = [
+            c
+            for c in service.webhook_emitter.emit.call_args_list
+            if c.args[0] == EventType.LEARNING_STAGED
+        ]
+        assert len(staged_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_concurrent_batch_promote_stages_each_learning_once(
+        self,
+        service: KnowledgeBridgeService,
+    ) -> None:
+        """Overlapping calls must not both pass the dedupe check."""
+        service.webhook_emitter.emit = AsyncMock()
+        original_exists = service.database.staged_source_exists
+
+        async def slow_exists(source: str, source_id: str) -> bool:
+            await asyncio.sleep(0.01)  # widen the check-then-write race window
+            return await original_exists(source, source_id)
+
+        service.database.staged_source_exists = slow_exists  # type: ignore[method-assign]
+        config = {"min_confidence": 0.7}
+
+        await asyncio.gather(
+            service.batch_promote("test-session", filter_config=config),
+            service.batch_promote("test-session", filter_config=config),
+        )
+
         queue = await service.database.query_staging_queue(status=None)
         assert len([e for e in queue if e["source_id"] == "learn-1"]) == 1
         staged_calls = [

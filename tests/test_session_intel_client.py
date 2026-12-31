@@ -517,6 +517,12 @@ async def test_get_session_learnings_maps_fields_for_promotion() -> None:
         ({"success_count": [1], "failure_count": {"a": 1}}, 0.75),
         ({"success_count": "2", "failure_count": None}, 0.75),
         ({"success_count": True, "failure_count": float("inf")}, 0.75),
+        ({"success_count": "1.0", "failure_count": 0}, 0.75),
+        ({"success_count": 1.0, "failure_count": 1.0}, 0.5),
+        ({"success_count": 2.7, "failure_count": "1.9"}, 0.562),
+        ({"success_count": 0, "failure_count": 10**400}, 0.0),
+        ({"success_count": 10**400, "failure_count": 0}, 0.75),
+        ({"success_count": float("inf"), "failure_count": float("nan")}, 0.75),
     ],
 )
 def test_derive_confidence(record: dict[str, Any], expected: float) -> None:
@@ -528,6 +534,13 @@ def test_as_learning_keeps_explicit_confidence() -> None:
     record = {**LEARNING_THIS_SESSION, "confidence": 0.95}
 
     assert _as_learning(record)["confidence"] == 0.95
+
+
+@pytest.mark.parametrize("explicit", [0, 0.0])
+def test_as_learning_preserves_explicit_zero_confidence(explicit: float) -> None:
+    record = {**LEARNING_THIS_SESSION, "confidence": explicit}
+
+    assert _as_learning(record)["confidence"] == explicit
 
 
 @pytest.mark.asyncio

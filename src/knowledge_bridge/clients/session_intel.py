@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from typing import Any, cast
 from uuid import uuid4
 
@@ -31,6 +32,7 @@ CLIENT_INFO = {"name": "knowledge-bridge", "version": "0.1.0"}
 RECALL_LIMIT = 500
 RECALL_DAYS = 3650
 NOTEBOOK_LIMIT = 500
+MAX_COUNT = 10**6
 
 
 def _list_of_dicts(value: Any) -> list[dict[str, Any]]:
@@ -58,13 +60,33 @@ def _as_learning(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _safe_count(value: Any) -> int:
-    """Parse a success/failure count; malformed or negative values become 0."""
+    """Parse a success/failure count into 0..MAX_COUNT.
+
+    Numeric strings and floats are accepted and floored ("1.0" -> 1, 2.7 -> 2).
+    bool, non-finite, negative and non-numeric values become 0; huge values
+    are clamped to MAX_COUNT.
+    """
     if isinstance(value, bool):
         return 0
     try:
-        return max(int(value or 0), 0)
-    except (TypeError, ValueError, OverflowError):
+        if isinstance(value, int):
+            number: int | float = value
+        elif isinstance(value, str):
+            try:
+                number = int(value)
+            except ValueError:
+                number = float(value)
+        elif isinstance(value, float):
+            number = value
+        else:
+            return 0
+        if isinstance(number, float):
+            if not math.isfinite(number):
+                return 0
+            number = math.floor(number)
+    except (ValueError, OverflowError):
         return 0
+    return min(max(number, 0), MAX_COUNT)
 
 
 def derive_confidence(record: dict[str, Any]) -> float:
