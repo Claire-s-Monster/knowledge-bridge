@@ -19,6 +19,8 @@ import pytest
 from knowledge_bridge.clients.session_intel import (
     SESSION_HEADER,
     SessionIntelligenceClient,
+    _as_learning,
+    derive_confidence,
 )
 
 SESSION_ID = "949b45a9-9b8a-44ee-b7bb-d203d5533da9"
@@ -333,6 +335,7 @@ def as_learning(record: dict[str, Any]) -> dict[str, Any]:
         **record,
         "problem": record["trigger_context"],
         "solution": record["learning_content"],
+        "confidence": 0.75,
     }
 
 
@@ -499,6 +502,28 @@ async def test_get_session_learnings_maps_fields_for_promotion() -> None:
     assert learning["solution"] == LEARNING_THIS_SESSION["learning_content"]
     assert learning["id"] == LEARNING_THIS_SESSION["id"]
     await client.close()
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        ({"success_count": 1, "failure_count": 0}, 0.75),
+        ({"success_count": 1, "failure_count": 1}, 0.5),
+        ({"success_count": 0, "failure_count": 0}, 0.75),
+        ({}, 0.75),
+        ({"success_count": -3, "failure_count": -1}, 0.75),
+        ({"success_count": 3, "failure_count": 1}, 0.6),
+    ],
+)
+def test_derive_confidence(record: dict[str, Any], expected: float) -> None:
+    assert derive_confidence(record) == expected
+    assert derive_confidence(record) < 0.8
+
+
+def test_as_learning_keeps_explicit_confidence() -> None:
+    record = {**LEARNING_THIS_SESSION, "confidence": 0.95}
+
+    assert _as_learning(record)["confidence"] == 0.95
 
 
 @pytest.mark.asyncio

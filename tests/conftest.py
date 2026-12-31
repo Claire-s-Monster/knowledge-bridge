@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from knowledge_bridge.clients.session_intel import SessionIntelligenceClient
+from knowledge_bridge.clients.session_intel import SessionIntelligenceClient, _as_learning
 from knowledge_bridge.clients.uckn import MockUCKNClient
 from knowledge_bridge.core.models import (
     KnowledgeMatch,
@@ -213,20 +213,30 @@ def mock_session_client() -> SessionIntelligenceClient:
             "confidence": 0.9,
         }
     )
+    # Real session-intelligence shape: no confidence, only success/failure
+    # counts. Passed through the client's mapping, as get_session_learnings does.
     client.get_session_learnings = AsyncMock(
         return_value=[
-            {
-                "id": "learn-1",
-                "problem": "Learning 1 problem",
-                "solution": "Learning 1 solution",
-                "confidence": 0.9,
-            },
-            {
-                "id": "learn-2",
-                "problem": "Learning 2 problem",
-                "solution": "Learning 2 solution",
-                "confidence": 0.6,
-            },
+            _as_learning(
+                {
+                    "id": "learn-1",
+                    "trigger_context": "Learning 1 problem",
+                    "learning_content": "Learning 1 solution",
+                    "source_session_id": "test-session",
+                    "success_count": 1,
+                    "failure_count": 0,
+                }
+            ),
+            _as_learning(
+                {
+                    "id": "learn-2",
+                    "trigger_context": "Learning 2 problem",
+                    "learning_content": "Learning 2 solution",
+                    "source_session_id": "test-session",
+                    "success_count": 1,
+                    "failure_count": 1,
+                }
+            ),
         ]
     )
     client.get_session_data = AsyncMock(

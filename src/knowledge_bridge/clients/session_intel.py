@@ -44,13 +44,31 @@ def _as_learning(record: dict[str, Any]) -> dict[str, Any]:
     """Add the problem/solution fields knowledge-bridge validates against.
 
     session-intelligence stores a learning as trigger_context (when it applies)
-    and learning_content (what to do). Keys already on the record win.
+    and learning_content (what to do). Keys already on the record win. A
+    confidence is derived from the success/failure counts when absent.
     """
-    return {
+    learning = {
         "problem": record.get("trigger_context"),
         "solution": record.get("learning_content"),
         **record,
     }
+    if learning.get("confidence") is None:
+        learning["confidence"] = derive_confidence(record)
+    return learning
+
+
+def derive_confidence(record: dict[str, Any]) -> float:
+    """Derive a confidence score from a learning's success/failure counts.
+
+    session-intelligence learnings carry no confidence, only success_count and
+    failure_count. With s successes and f failures (negatives clamped to 0,
+    missing treated as 0) the score is 0.75 * (s + 1) / (s + f + 1), rounded
+    to 3 places. It is capped at 0.75, below the immediate-promotion threshold,
+    so derived scores always stage for curator review and never auto-promote.
+    """
+    s = max(int(record.get("success_count") or 0), 0)
+    f = max(int(record.get("failure_count") or 0), 0)
+    return round(0.75 * (s + 1) / (s + f + 1), 3)
 
 
 class SessionIntelligenceClient:

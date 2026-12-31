@@ -176,6 +176,27 @@ class TestBatchPromote:
         assert result.rejected == 0
         assert result.promoted_immediately + result.staged_for_review == 1
 
+    @pytest.mark.asyncio
+    async def test_batch_promote_stop_hook_filter_stages_and_rejects(
+        self,
+        service: KnowledgeBridgeService,
+    ) -> None:
+        """min_confidence 0.7 stages the s=1,f=0 learning and rejects s=1,f=1."""
+        result = await service.batch_promote(
+            "test-session",
+            filter_config={"min_confidence": 0.7},
+        )
+
+        assert result.total_learnings == 2
+        assert result.promoted_immediately == 0
+        assert result.staged_for_review == 1
+        assert result.rejected == 1
+        staged, rejected = result.details
+        assert staged.status == "staged"
+        assert rejected.status == "rejected"
+        assert "0.5" in rejected.reason
+        assert "0.7" in rejected.reason
+
 
 class TestGetStagingQueue:
     """Tests for get_staging_queue tool."""

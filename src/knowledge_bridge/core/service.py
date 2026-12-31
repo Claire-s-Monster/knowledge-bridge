@@ -241,6 +241,9 @@ class KnowledgeBridgeService:
         learnings = await self.session_client.get_session_learnings(session_id)
 
         if not learnings:
+            logger.info(
+                f"batch_promote session={session_id} total=0 staged=0 promoted=0 rejected=0"
+            )
             return BatchPromotionResult(
                 total_learnings=0,
                 promoted_immediately=0,
@@ -260,24 +263,28 @@ class KnowledgeBridgeService:
             category = learning.get("category", "")
 
             if confidence < min_confidence:
+                reason = f"Confidence {confidence} below threshold {min_confidence}"
+                logger.info(f"batch_promote rejected learning {learning.get('id')}: {reason}")
                 results.append(
                     PromotionResult(
                         success=False,
                         entry_id="",
                         status="rejected",
-                        reason=f"Confidence {confidence} below threshold {min_confidence}",
+                        reason=reason,
                     )
                 )
                 rejected += 1
                 continue
 
             if categories and category not in categories:
+                reason = f"Category {category} not in filter {categories}"
+                logger.info(f"batch_promote rejected learning {learning.get('id')}: {reason}")
                 results.append(
                     PromotionResult(
                         success=False,
                         entry_id="",
                         status="rejected",
-                        reason=f"Category {category} not in filter {categories}",
+                        reason=reason,
                     )
                 )
                 rejected += 1
@@ -302,7 +309,15 @@ class KnowledgeBridgeService:
                 staged += 1
             else:
                 rejected += 1
+                logger.info(
+                    f"batch_promote rejected learning {learning.get('id')}: "
+                    f"{result.status} ({result.reason})"
+                )
 
+        logger.info(
+            f"batch_promote session={session_id} total={len(learnings)} "
+            f"staged={staged} promoted={promoted} rejected={rejected}"
+        )
         return BatchPromotionResult(
             total_learnings=len(learnings),
             promoted_immediately=promoted,
