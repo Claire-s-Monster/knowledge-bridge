@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from typing import Any, cast
 from uuid import uuid4
 
@@ -31,6 +32,7 @@ CLIENT_INFO = {"name": "knowledge-bridge", "version": "0.1.0"}
 RECALL_LIMIT = 500
 RECALL_DAYS = 3650
 NOTEBOOK_LIMIT = 500
+MAX_COUNT = 10**6
 
 
 def _list_of_dicts(value: Any) -> list[dict[str, Any]]:
@@ -44,13 +46,64 @@ def _as_learning(record: dict[str, Any]) -> dict[str, Any]:
     """Add the problem/solution fields knowledge-bridge validates against.
 
     session-intelligence stores a learning as trigger_context (when it applies)
-    and learning_content (what to do). Keys already on the record win.
+    and learning_content (what to do). Keys already on the record win. A
+    confidence is derived from the success/failure counts when absent.
     """
-    return {
+    learning = {
         "problem": record.get("trigger_context"),
         "solution": record.get("learning_content"),
         **record,
     }
+    if learning.get("confidence") is None:
+        learning["confidence"] = derive_confidence(record)
+    return learning
+
+
+def _safe_count(value: Any) -> int:
+    """Parse a success/failure count into 0..MAX_COUNT.
+
+    Numeric strings and floats are accepted and floored ("1.0" -> 1, 2.7 -> 2).
+    bool, non-finite, negative and non-numeric values become 0; huge values
+    are clamped to MAX_COUNT.
+    """
+    if isinstance(value, bool):
+        return 0
+    try:
+        if isinstance(value, int):
+            number: int | float = value
+        elif isinstance(value, str):
+            try:
+                number = int(value)
+            except ValueError:
+                number = float(value)
+                if number == math.inf and "inf" not in value.lower():
+                    # Oversized numeric string ("9" * 5000), not the literal "inf".
+                    return MAX_COUNT
+        elif isinstance(value, float):
+            number = value
+        else:
+            return 0
+        if isinstance(number, float):
+            if not math.isfinite(number):
+                return 0
+            number = math.floor(number)
+    except (ValueError, OverflowError):
+        return 0
+    return min(max(number, 0), MAX_COUNT)
+
+
+def derive_confidence(record: dict[str, Any]) -> float:
+    """Derive a confidence score from a learning's success/failure counts.
+
+    session-intelligence learnings carry no confidence, only success_count and
+    failure_count. With s successes and f failures (negatives clamped to 0,
+    missing treated as 0) the score is 0.75 * (s + 1) / (s + f + 1), rounded
+    to 3 places. It is capped at 0.75, below the immediate-promotion threshold,
+    so derived scores always stage for curator review and never auto-promote.
+    """
+    s = _safe_count(record.get("success_count"))
+    f = _safe_count(record.get("failure_count"))
+    return round(0.75 * (s + 1) / (s + f + 1), 3)
 
 
 class SessionIntelligenceClient:

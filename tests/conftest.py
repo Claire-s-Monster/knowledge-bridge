@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from knowledge_bridge.clients.session_intel import SessionIntelligenceClient
+from knowledge_bridge.clients.session_intel import SessionIntelligenceClient, _as_learning
 from knowledge_bridge.clients.uckn import MockUCKNClient
 from knowledge_bridge.core.models import (
     KnowledgeMatch,
@@ -34,6 +34,10 @@ class MockDatabaseBackend(BaseDatabaseBackend):
         self._events: list[dict[str, Any]] = []
         self._feedback: list[dict[str, Any]] = []
         self._searches: list[dict[str, Any]] = []
+        self.dedupe_index_present = True
+
+    async def session_dedupe_index_present(self) -> bool:
+        return self.dedupe_index_present
 
     async def initialize(self) -> None:
         self._is_connected = True
@@ -42,11 +46,27 @@ class MockDatabaseBackend(BaseDatabaseBackend):
         self._is_connected = False
 
     # Staging Queue
-    async def save_staged_entry(self, entry_data: dict[str, Any]) -> None:
+    async def save_staged_entry(self, entry_data: dict[str, Any]) -> bool:
+        # Same uniqueness as the SQLite partial unique index; no await between
+        # check and write, so it is atomic like the database insert.
+        if entry_data["source"] == "session-intelligence" and entry_data.get("source_id"):
+            if any(
+                e.get("source") == "session-intelligence"
+                and e.get("source_id") == entry_data["source_id"]
+                for e in self._staging_queue.values()
+            ):
+                return False
         self._staging_queue[entry_data["id"]] = entry_data
+        return True
 
     async def get_staged_entry(self, entry_id: str) -> dict[str, Any] | None:
         return self._staging_queue.get(entry_id)
+
+    async def staged_source_exists(self, source: str, source_id: str) -> bool:
+        return any(
+            e.get("source") == source and e.get("source_id") == source_id
+            for e in self._staging_queue.values()
+        )
 
     async def query_staging_queue(
         self,
@@ -213,20 +233,30 @@ def mock_session_client() -> SessionIntelligenceClient:
             "confidence": 0.9,
         }
     )
+    # Real session-intelligence shape: no confidence, only success/failure
+    # counts. Passed through the client's mapping, as get_session_learnings does.
     client.get_session_learnings = AsyncMock(
         return_value=[
-            {
-                "id": "learn-1",
-                "problem": "Learning 1 problem",
-                "solution": "Learning 1 solution",
-                "confidence": 0.9,
-            },
-            {
-                "id": "learn-2",
-                "problem": "Learning 2 problem",
-                "solution": "Learning 2 solution",
-                "confidence": 0.6,
-            },
+            _as_learning(
+                {
+                    "id": "learn-1",
+                    "trigger_context": "Learning 1 problem",
+                    "learning_content": "Learning 1 solution",
+                    "source_session_id": "test-session",
+                    "success_count": 1,
+                    "failure_count": 0,
+                }
+            ),
+            _as_learning(
+                {
+                    "id": "learn-2",
+                    "trigger_context": "Learning 2 problem",
+                    "learning_content": "Learning 2 solution",
+                    "source_session_id": "test-session",
+                    "success_count": 1,
+                    "failure_count": 1,
+                }
+            ),
         ]
     )
     client.get_session_data = AsyncMock(

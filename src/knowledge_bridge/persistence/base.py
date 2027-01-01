@@ -55,14 +55,29 @@ class BaseDatabaseBackend(ABC):
     # ===== Staging Queue Operations =====
 
     @abstractmethod
-    async def save_staged_entry(self, entry_data: dict[str, Any]) -> None:
-        """Save or update a staged entry."""
+    async def save_staged_entry(self, entry_data: dict[str, Any]) -> bool:
+        """Save a staged entry; return True if a row was written.
+
+        A session-intelligence entry with a source_id is inserted atomically and
+        never replaces an existing row for the same (source, source_id); False
+        means it was already present and nothing was written. Other entries
+        are saved or replaced by id and always return True.
+        """
         pass
 
     @abstractmethod
     async def get_staged_entry(self, entry_id: str) -> dict[str, Any] | None:
         """Get a staged entry by ID."""
         pass
+
+    @abstractmethod
+    async def staged_source_exists(self, source: str, source_id: str) -> bool:
+        """Return True if a staging row exists for (source, source_id) in any status."""
+        pass
+
+    async def session_dedupe_index_present(self) -> bool:
+        """Return True if the atomic session-intelligence dedupe index is active."""
+        return True
 
     @abstractmethod
     async def query_staging_queue(

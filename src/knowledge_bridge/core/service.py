@@ -6,6 +6,7 @@ Orchestrates promotion, retrieval, feedback, and webhook operations.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -55,6 +56,31 @@ class KnowledgeBridgeService:
         self.session_client = session_client
         self.knowledge_store_client = knowledge_store_client
         self.webhook_emitter = webhook_emitter
+
+    @staticmethod
+    def _already_processed(learning_id: str | None) -> PromotionResult:
+        """Result for a session-intelligence learning that is already staged."""
+        return PromotionResult(
+            success=True,
+            entry_id="",
+            status="already_processed",
+            reason=f"Learning {learning_id} was already processed",
+        )
+
+    @staticmethod
+    def _normalize_confidence(value: Any) -> float:
+        """Coerce an explicit confidence to a float in 0..1, else 0.0."""
+        if isinstance(value, bool):
+            logger.debug("batch_promote invalid confidence %r treated as 0.0", value)
+            return 0.0
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            number = math.nan
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+            logger.debug("batch_promote invalid confidence %r treated as 0.0", value)
+            return 0.0
+        return number
 
     def _validate_staging_entry(self, content: dict[str, Any]) -> tuple[bool, str]:
         """Validate that entry has required fields for promotion.
@@ -157,12 +183,21 @@ class KnowledgeBridgeService:
 
         # Decide on immediate vs staged
         if promotion_type == "immediate":
+            # Cheap early skip so a known duplicate is not sent to UCKN; the
+            # atomic insert below is what guarantees correctness.
+            if (
+                source == "session-intelligence"
+                and learning_id
+                and await self.database.staged_source_exists(source, learning_id)
+            ):
+                return self._already_processed(learning_id)
+
             # Promote directly to UCKN
             result = await self.knowledge_store_client.promote(content)
             uckn_id = result.get("id", entry_id)
 
             # Save to staging as promoted
-            await self.database.save_staged_entry(
+            saved = await self.database.save_staged_entry(
                 {
                     "id": entry_id,
                     "source": source,
@@ -172,6 +207,8 @@ class KnowledgeBridgeService:
                     "promoted_to": uckn_id,
                 }
             )
+            if not saved:
+                return self._already_processed(learning_id)
 
             # Emit event
             await self.webhook_emitter.emit(
@@ -192,7 +229,7 @@ class KnowledgeBridgeService:
             )
         else:
             # Stage for review
-            await self.database.save_staged_entry(
+            saved = await self.database.save_staged_entry(
                 {
                     "id": entry_id,
                     "source": source,
@@ -201,6 +238,8 @@ class KnowledgeBridgeService:
                     "status": "pending",
                 }
             )
+            if not saved:
+                return self._already_processed(learning_id)
 
             # Emit event
             await self.webhook_emitter.emit(
@@ -241,6 +280,10 @@ class KnowledgeBridgeService:
         learnings = await self.session_client.get_session_learnings(session_id)
 
         if not learnings:
+            logger.info(
+                "batch_promote session=%r total=0 staged=0 promoted=0 rejected=0",
+                session_id,
+            )
             return BatchPromotionResult(
                 total_learnings=0,
                 promoted_immediately=0,
@@ -249,35 +292,62 @@ class KnowledgeBridgeService:
                 details=[],
             )
 
+        if not await self.database.session_dedupe_index_present():
+            reason = (
+                "Dedupe index idx_staging_si_source_id is missing (duplicate "
+                "session-intelligence rows in staging_queue?); staging disabled"
+            )
+            logger.error("batch_promote session=%r failing closed: %s", session_id, reason)
+            return BatchPromotionResult(
+                total_learnings=len(learnings),
+                promoted_immediately=0,
+                staged_for_review=0,
+                rejected=len(learnings),
+                details=[
+                    PromotionResult(success=False, entry_id="", status="rejected", reason=reason)
+                    for _ in learnings
+                ],
+            )
+
         results: list[PromotionResult] = []
         promoted = 0
         staged = 0
         rejected = 0
+        already_processed = 0
 
         for learning in learnings:
             # Apply filters
-            confidence = learning.get("confidence", 0.5)
+            confidence = self._normalize_confidence(learning.get("confidence", 0.5))
             category = learning.get("category", "")
 
             if confidence < min_confidence:
+                reason = f"Confidence {confidence} below threshold {min_confidence}"
+                logger.debug("batch_promote rejected learning %r: %r", learning.get("id"), reason)
                 results.append(
                     PromotionResult(
                         success=False,
                         entry_id="",
                         status="rejected",
-                        reason=f"Confidence {confidence} below threshold {min_confidence}",
+                        reason=reason,
                     )
                 )
                 rejected += 1
                 continue
 
             if categories and category not in categories:
+                reason = f"Category {category} not in filter {categories}"
+                logger.debug(
+                    "batch_promote rejected learning %r (category %r): %r",
+                    learning.get("id"),
+                    category,
+                    reason,
+                )
                 results.append(
                     PromotionResult(
                         success=False,
                         entry_id="",
                         status="rejected",
-                        reason=f"Category {category} not in filter {categories}",
+                        reason=reason,
                     )
                 )
                 rejected += 1
@@ -288,12 +358,23 @@ class KnowledgeBridgeService:
                 "immediate" if confidence >= self.IMMEDIATE_PROMOTION_THRESHOLD else "staged"
             )
 
+            learning_id = learning.get("id")
+            if learning_id and await self.database.staged_source_exists(
+                "session-intelligence", learning_id
+            ):
+                logger.debug("batch_promote skip already-processed learning %r", learning_id)
+                already_processed += 1
+                continue
+
             result = await self.promote_learning(
                 source="session-intelligence",
-                learning_id=learning.get("id"),
+                learning_id=learning_id,
                 content=learning,
                 promotion_type=promotion_type,
             )
+            if result.status == "already_processed":
+                already_processed += 1
+                continue
             results.append(result)
 
             if result.status == "promoted":
@@ -302,12 +383,29 @@ class KnowledgeBridgeService:
                 staged += 1
             else:
                 rejected += 1
+                logger.debug(
+                    "batch_promote rejected learning %r: %r (%r)",
+                    learning.get("id"),
+                    result.status,
+                    result.reason,
+                )
 
+        logger.info(
+            "batch_promote session=%r total=%d staged=%d promoted=%d rejected=%d "
+            "already_processed=%d",
+            session_id,
+            len(learnings),
+            staged,
+            promoted,
+            rejected,
+            already_processed,
+        )
         return BatchPromotionResult(
             total_learnings=len(learnings),
             promoted_immediately=promoted,
             staged_for_review=staged,
             rejected=rejected,
+            already_processed=already_processed,
             details=results,
         )
 
