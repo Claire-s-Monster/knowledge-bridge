@@ -70,9 +70,12 @@ class KnowledgeBridgeService:
     @staticmethod
     def _normalize_confidence(value: Any) -> float:
         """Coerce an explicit confidence to a float in 0..1, else 0.0."""
+        if isinstance(value, bool):
+            logger.debug("batch_promote invalid confidence %r treated as 0.0", value)
+            return 0.0
         try:
             number = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             number = math.nan
         if not math.isfinite(number) or not 0.0 <= number <= 1.0:
             logger.debug("batch_promote invalid confidence %r treated as 0.0", value)
@@ -287,6 +290,23 @@ class KnowledgeBridgeService:
                 staged_for_review=0,
                 rejected=0,
                 details=[],
+            )
+
+        if not await self.database.session_dedupe_index_present():
+            reason = (
+                "Dedupe index idx_staging_si_source_id is missing (duplicate "
+                "session-intelligence rows in staging_queue?); staging disabled"
+            )
+            logger.error("batch_promote session=%r failing closed: %s", session_id, reason)
+            return BatchPromotionResult(
+                total_learnings=len(learnings),
+                promoted_immediately=0,
+                staged_for_review=0,
+                rejected=len(learnings),
+                details=[
+                    PromotionResult(success=False, entry_id="", status="rejected", reason=reason)
+                    for _ in learnings
+                ],
             )
 
         results: list[PromotionResult] = []

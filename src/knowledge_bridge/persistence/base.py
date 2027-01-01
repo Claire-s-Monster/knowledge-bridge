@@ -75,6 +75,10 @@ class BaseDatabaseBackend(ABC):
         """Return True if a staging row exists for (source, source_id) in any status."""
         pass
 
+    async def session_dedupe_index_present(self) -> bool:
+        """Return True if the atomic session-intelligence dedupe index is active."""
+        return True
+
     @abstractmethod
     async def query_staging_queue(
         self,

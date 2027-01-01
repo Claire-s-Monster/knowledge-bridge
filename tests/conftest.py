@@ -34,6 +34,10 @@ class MockDatabaseBackend(BaseDatabaseBackend):
         self._events: list[dict[str, Any]] = []
         self._feedback: list[dict[str, Any]] = []
         self._searches: list[dict[str, Any]] = []
+        self.dedupe_index_present = True
+
+    async def session_dedupe_index_present(self) -> bool:
+        return self.dedupe_index_present
 
     async def initialize(self) -> None:
         self._is_connected = True

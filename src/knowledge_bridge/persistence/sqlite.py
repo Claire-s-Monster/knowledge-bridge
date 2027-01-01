@@ -53,9 +53,12 @@ class SQLiteBackend(BaseDatabaseBackend):
     CREATE INDEX IF NOT EXISTS idx_staging_status ON staging_queue(status);
     CREATE INDEX IF NOT EXISTS idx_staging_created ON staging_queue(created_at);
     CREATE INDEX IF NOT EXISTS idx_staging_source ON staging_queue(source);
+    -- The older non-unique index is superseded by the unique one below.
+    DROP INDEX IF EXISTS idx_staging_source_id;
     -- Atomic dedupe of session-intelligence learnings (also serves source/source_id
-    -- lookups). The live DB has no session-intelligence rows, so creating this
-    -- unique index on an existing database is safe.
+    -- lookups). Creation fails if an existing DB already holds duplicate
+    -- session-intelligence rows. initialize() then logs an error and
+    -- batch_promote fails closed. (No semicolons in comments: SCHEMA is split on them.)
     CREATE UNIQUE INDEX IF NOT EXISTS idx_staging_si_source_id ON staging_queue(source, source_id)
         WHERE source = 'session-intelligence' AND source_id IS NOT NULL;
 
@@ -170,6 +173,14 @@ class SQLiteBackend(BaseDatabaseBackend):
         )
         await self._conn.commit()
 
+        if not await self.session_dedupe_index_present():
+            logger.error(
+                "Unique index idx_staging_si_source_id is missing, most likely because "
+                "staging_queue already contains duplicate session-intelligence rows "
+                "(same source_id). Remove the duplicates and restart; until then "
+                "batch_promote rejects all session-intelligence learnings."
+            )
+
         self._is_connected = True
         logger.info(f"SQLite database initialized: {self.db_path}")
 
@@ -252,6 +263,17 @@ class SQLiteBackend(BaseDatabaseBackend):
                     result["content"] = json.loads(result["content"])
                 return result
             return None
+
+    async def session_dedupe_index_present(self) -> bool:
+        """Return True if the unique session-intelligence dedupe index exists."""
+        self._ensure_connected()
+        assert self._conn is not None
+
+        async with self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_staging_si_source_id' AND tbl_name = 'staging_queue'"
+        ) as cursor:
+            return await cursor.fetchone() is not None
 
     async def staged_source_exists(self, source: str, source_id: str) -> bool:
         """Return True if a staging row exists for (source, source_id) in any status."""

@@ -283,6 +283,28 @@ class TestBatchPromote:
         assert result.rejected == 3
 
     @pytest.mark.asyncio
+    async def test_batch_promote_huge_int_and_bool_confidence_rejected(
+        self,
+        service: KnowledgeBridgeService,
+        mock_session_client,
+    ) -> None:
+        """10**400 overflows float(); True must not become 1.0 and promote."""
+        base = {"problem": "p", "solution": "s"}
+        mock_session_client.get_session_learnings.return_value = [
+            {**base, "id": "a", "confidence": 10**400},
+            {**base, "id": "b", "confidence": True},
+            {**base, "id": "c", "confidence": False},
+        ]
+        service.knowledge_store_client.promote = AsyncMock()
+
+        result = await service.batch_promote("s", filter_config={"min_confidence": 0.5})
+
+        assert result.promoted_immediately == 0
+        assert result.staged_for_review == 0
+        assert result.rejected == 3
+        service.knowledge_store_client.promote.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_immediate_promotion_duplicate_emits_nothing(
         self,
         service: KnowledgeBridgeService,
@@ -359,6 +381,83 @@ class TestSQLiteStagedDedupe:
         assert result.staged_for_review == 0
         assert result.already_processed == 1
         service.webhook_emitter.emit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_missing_index_fails_closed(
+        self,
+        service: KnowledgeBridgeService,
+        mock_session_client,
+        tmp_path,
+    ) -> None:
+        """Duplicate pre-seeded rows block the unique index; nothing is staged."""
+        import sqlite3
+
+        path = tmp_path / "kb.db"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE staging_queue (id TEXT PRIMARY KEY, source TEXT NOT NULL, "
+            "source_id TEXT, content TEXT NOT NULL, created_at TEXT, "
+            "status TEXT DEFAULT 'pending', curator_notes TEXT, promoted_to TEXT)"
+        )
+        for i in (1, 2):
+            conn.execute(
+                "INSERT INTO staging_queue (id, source, source_id, content) "
+                "VALUES (?, 'session-intelligence', 'dup', '{}')",
+                (f"old-{i}",),
+            )
+        conn.commit()
+        conn.close()
+
+        db = SQLiteBackend(path)
+        await db.initialize()
+        try:
+            assert await db.session_dedupe_index_present() is False
+            service.database = db
+            service.webhook_emitter.emit = AsyncMock()
+            learnings = await mock_session_client.get_session_learnings("s")
+
+            result = await service.batch_promote("s", filter_config={"min_confidence": 0.0})
+
+            assert result.staged_for_review == 0
+            assert result.promoted_immediately == 0
+            assert result.rejected == len(learnings)
+            assert all("index" in d.reason for d in result.details)
+            service.webhook_emitter.emit.assert_not_called()
+            assert len(await db.query_staging_queue(status=None)) == 2
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_index_present_on_fresh_db(self, tmp_path) -> None:
+        db = SQLiteBackend(tmp_path / "kb.db")
+        await db.initialize()
+        try:
+            assert await db.session_dedupe_index_present() is True
+        finally:
+            await db.close()
+
+    @pytest.mark.asyncio
+    async def test_old_non_unique_index_is_dropped(self, tmp_path) -> None:
+        import sqlite3
+
+        path = tmp_path / "kb.db"
+        db = SQLiteBackend(path)
+        await db.initialize()
+        await db.close()
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE INDEX idx_staging_source_id ON staging_queue(source_id)")
+        conn.commit()
+        conn.close()
+
+        db = SQLiteBackend(path)
+        await db.initialize()
+        try:
+            async with db._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'idx_staging_source_id'"
+            ) as cur:
+                assert await cur.fetchone() is None
+        finally:
+            await db.close()
 
 
 class TestGetStagingQueue:
